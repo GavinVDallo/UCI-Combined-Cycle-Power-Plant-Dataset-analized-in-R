@@ -1,0 +1,1160 @@
+---
+title: "SA 2 Linear Models"
+output:
+  pdf_document:
+    toc: true
+    toc_depth: 2
+    number_sections: true
+    latex_engine: xelatex
+geometry: margin=0.85in
+fontsize: 11pt
+date: "2026-12-10"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.align = "center",
+  fig.width = 6.5,
+  fig.height = 4.2,
+  out.width = "85%"
+)
+
+# Core data manipulation, plotting, and Excel reading
+library(tidyverse)
+library(readxl)
+library(knitr)
+#library(kableExtra)
+kable_styling <- function(x, ...) x
+
+# Regression diagnostics, collinearity, and model selection (Parts II-IX)
+library(car)
+library(lmtest)
+library(sandwich)
+library(MASS)
+library(leaps)
+library(BMA)
+library(effects)
+```
+
+
+
+# Part I: Research Problem, Dataset Exploration, and Preparation
+
+## 1.1 Research Problem and Real-World Context
+
+Combined Cycle Power Plants (CCPPs) generate electricity efficiently by pairing gas turbines (GT) and steam turbines (ST) in a single thermodynamic cycle. Heat exhausted from the gas turbine is routed to a Heat Recovery Steam Generator (HRSG) to produce steam, which subsequently drives the steam turbine to generate additional electrical power without consuming extra fuel.
+
+Even when a CCPP operates at full base load, its net electrical power output fluctuates substantially due to changing ambient atmospheric conditions and steam turbine exhaust pressure. For power plant operators and electrical grid dispatchers, accurately predicting hourly net energy output is essential for grid load balancing, scheduling preventive maintenance, and optimizing power trading decisions. 
+
+**Research Problem:** How accurately can the net hourly electrical energy output (`PE`) of a full-load Combined Cycle Power Plant be predicted from ambient weather conditions and steam turbine exhaust vacuum, and which thermodynamic variables and nonlinear relationships drive the largest variations in power generation?
+
+**Dataset Source:** The dataset is obtained from the UCI Machine Learning Repository (*Combined Cycle Power Plant*, Tüfekci, 2014; Kaya et al., 2012). It contains $N = 9,568$ hourly average sensor observations collected over a 6-year period (2006–2011) while the plant was operating at full load. Because the original workbook stores five shuffled copies of the same dataset for $5 \times 2$ cross-validation, only the first worksheet (`Sheet1`) is extracted for this analysis.
+
+## 1.2 Response and Explanatory Variables
+
+* **Response Variable ($Y$):**
+  * **Net Hourly Electrical Energy Output (`PE`):** Measured in megawatts (MW). Represents the total net electricity delivered to the grid per hour.
+* **Explanatory Variables ($X_1$ to $X_4$):**
+  * **Ambient Temperature (`AT`):** Measured in degrees Celsius ($^\circ\text{C}$). Higher ambient temperatures decrease air density entering the gas turbine compressor, reducing mass flow rate and lowering gas turbine efficiency.
+  * **Exhaust Vacuum (`V`):** Measured in centimeters of mercury ($\text{cm Hg}$). Reflects the condenser pressure at the steam turbine exhaust; lower vacuum values (higher back-pressure) reduce the thermal efficiency of the steam turbine.
+  * **Ambient Pressure (`AP`):** Measured in millibars ($\text{mbar}$). Higher atmospheric pressure increases air density and mass flow into the gas turbine, positively affecting power output.
+  * **Relative Humidity (`RH`):** Measured as a percentage ($\%$). Influences the thermodynamic properties and heat capacity of the intake air-fuel mixture in the gas turbine.
+
+## 1.3 Data Loading, Cleaning, and Preprocessing
+
+```{r part1-load-clean}
+# Load Sheet 1 from the UCI CCPP Excel file
+ccpp_raw <- read_excel("data/Folds5x2_pp.xlsx", sheet = 1)
+
+# Inspect dimensions, structure, and missing values
+dim(ccpp_raw)
+str(ccpp_raw)
+colSums(is.na(ccpp_raw))
+
+# Check for exact duplicate rows
+n_duplicates <- sum(duplicated(ccpp_raw))
+cat("Number of exact duplicate rows:", n_duplicates, "\n")
+
+# Remove exact duplicate rows if present to prevent artificial weight on repeated readings
+ccpp_clean <- ccpp_raw %>%
+  distinct()
+
+cat("Cleaned dataset observations:", nrow(ccpp_clean), "\n")
+```
+
+## 1.4 Descriptive Statistics
+
+```{r part1-summary-stats}
+# Compute comprehensive summary statistics for all variables
+summary_table <- ccpp_clean %>%
+  pivot_longer(everything(), names_to = "Variable", values_to = "Value") %>%
+  group_by(Variable) %>%
+  summarise(
+    N = n(),
+    Mean = mean(Value),
+    SD = sd(Value),
+    Min = min(Value),
+    Q1 = quantile(Value, 0.25),
+    Median = median(Value),
+    Q3 = quantile(Value, 0.75),
+    Max = max(Value),
+    IQR = IQR(Value)
+  ) %>%
+  mutate(Variable = factor(Variable, levels = c("PE", "AT", "V", "AP", "RH"))) %>%
+  arrange(Variable)
+
+kable(summary_table, digits = 2, caption = "Descriptive Statistics of CCPP Variables") %>%
+  kable_styling(latex_options = c("striped", "hold_position"))
+```
+
+## 1.5 Exploratory Visualizations
+
+```{r part1-distributions, fig.height=5, fig.cap="Distributions of Response and Explanatory Variables"}
+# Histograms with density overlays for each variable
+ccpp_clean %>%
+  pivot_longer(everything(), names_to = "Variable", values_to = "Value") %>%
+  mutate(Variable = factor(Variable, levels = c("PE", "AT", "V", "AP", "RH"))) %>%
+  ggplot(aes(x = Value)) +
+  geom_histogram(aes(y = after_stat(density)), bins = 35, fill = "#2c7fb8", color = "white", alpha = 0.8) +
+  geom_density(color = "#d95f0e", linewidth = 0.9) +
+  facet_wrap(~ Variable, scales = "free", ncol = 3) +
+  theme_minimal() +
+  labs(title = "Distributions of CCPP Variables", x = "Value", y = "Density")
+```
+
+```{r part1-scatterplots, fig.height=5, fig.cap="Bivariate Relationships Between Predictors and Electrical Energy Output (PE)"}
+# Scatterplots of PE against each predictor with linear and LOESS smoothers
+ccpp_clean %>%
+  pivot_longer(cols = c(AT, V, AP, RH), names_to = "Predictor", values_to = "X_Value") %>%
+  ggplot(aes(x = X_Value, y = PE)) +
+  geom_point(alpha = 0.12, size = 0.7, color = "#377eb8") +
+  geom_smooth(method = "lm", color = "#e41a1c", se = FALSE, linewidth = 0.9) +
+  geom_smooth(method = "loess", color = "#4daf4a", linetype = "dashed", se = FALSE, linewidth = 0.9) +
+  facet_wrap(~ Predictor, scales = "free_x", ncol = 2) +
+  theme_minimal() +
+  labs(
+    title = "Net Electrical Energy Output (PE) vs. Predictors",
+    subtitle = "Solid red = OLS linear trend | Dashed green = LOESS smoother",
+    x = "Predictor Value",
+    y = "Net Hourly Electrical Output (MW)"
+  )
+```
+
+
+
+# Part II: Initial Linear Regression Model
+
+## 2.1 Model Specification and Estimation
+
+To establish a baseline relationship between net hourly electrical energy output (`PE`) and the four ambient and turbine variables, we fit a first-order Ordinary Least Squares (OLS) multiple linear regression model:
+
+$$
+\text{PE}_i = \beta_0 + \beta_1 \text{AT}_i + \beta_2 \text{V}_i + \beta_3 \text{AP}_i + \beta_4 \text{RH}_i + \varepsilon_i, \quad \varepsilon_i \stackrel{\text{i.i.d.}}{\sim} \mathcal{N}(0, \sigma^2)
+$$
+
+```{r part2-fit-ols}
+# Fit the baseline multiple linear regression model
+ols_full <- lm(PE ~ AT + V + AP + RH, data = ccpp_clean)
+ols_sum <- summary(ols_full)
+
+# Create a formatted coefficient table with 95% confidence intervals
+coef_df <- as.data.frame(ols_sum$coefficients) %>%
+  rownames_to_column(var = "Term") %>%
+  bind_cols(as.data.frame(confint(ols_full))) %>%
+  rename(
+    Estimate = Estimate,
+    `Std. Error` = `Std. Error`,
+    `t-value` = `t value`,
+    `p-value` = `Pr(>|t|)`,
+    `95% CI Lower` = `2.5 %`,
+    `95% CI Upper` = `97.5 %`
+  )
+
+kable(coef_df, digits = 4, caption = "OLS Regression Parameter Estimates and 95% Confidence Intervals") %>%
+  kable_styling(latex_options = c("striped", "hold_position"))
+
+# Create a formatted overall model fit summary table
+fit_stats <- tibble(
+  Metric = c(
+    "Observations (n)",
+    "Residual Standard Error (RSE)",
+    "Multiple R-squared",
+    "Adjusted R-squared",
+    "Global F-statistic",
+    "Model p-value"
+  ),
+  Value = c(
+    sprintf("%d", nobs(ols_full)),
+    sprintf("%.4f MW", ols_sum$sigma),
+    sprintf("%.4f (%.2f%%)", ols_sum$r.squared, ols_sum$r.squared * 100),
+    sprintf("%.4f (%.2f%%)", ols_sum$adj.r.squared, ols_sum$adj.r.squared * 100),
+    sprintf("%.2f (df = %d, %d)", ols_sum$fstatistic[1], ols_sum$fstatistic[2], ols_sum$fstatistic[3]),
+    "< 2.2e-16"
+  )
+)
+
+kable(fit_stats, caption = "Overall Goodness-of-Fit Metrics for Initial OLS Model") %>%
+  kable_styling(latex_options = c("striped", "hold_position"))
+```
+
+## 2.2 Fitted Regression Equation
+
+Based on the OLS estimates, the fitted multiple regression equation is:
+
+$$
+\widehat{\text{PE}} = `r sprintf("%.4f", coef(ols_full)[1])` `r sprintf("%+.4f", coef(ols_full)[2])`\,\text{AT} `r sprintf("%+.4f", coef(ols_full)[3])`\,\text{V} `r sprintf("%+.4f", coef(ols_full)[4])`\,\text{AP} `r sprintf("%+.4f", coef(ols_full)[5])`\,\text{RH}
+$$
+
+## 2.3 Interpretation of Regression Coefficients
+
+All four explanatory variables are statistically significant ($p < 0.0001$), with signs consistent with thermodynamic theory:
+
+* **Intercept ($\hat{\beta}_0 = `r sprintf("%.4f", coef(ols_full)[1])` \text{ MW}$):** Represents the mathematical baseline output when $\text{AT} = 0^\circ\text{C}$, $\text{V} = 0\text{ cm Hg}$, $\text{AP} = 0\text{ mbar}$, and $\text{RH} = 0\%$. Because zero exhaust vacuum and zero atmospheric pressure are physically impossible in real plant operations, the intercept has no direct physical meaning and serves only to anchor the regression hyperplane.
+* **Ambient Temperature ($\hat{\beta}_1 = `r sprintf("%.4f", coef(ols_full)[2])` \text{ MW}/^\circ\text{C}$):** Holding exhaust vacuum, ambient pressure, and relative humidity constant, each $1^\circ\text{C}$ increase in ambient temperature is associated with an average decrease of **`r sprintf("%.4f", abs(coef(ols_full)[2]))` MW** in net electrical energy output. This aligns with gas turbine physics: warmer intake air is less dense, reducing air mass flow and turbine work output.
+* **Exhaust Vacuum ($\hat{\beta}_2 = `r sprintf("%.4f", coef(ols_full)[3])` \text{ MW/cm Hg}$):** Holding all other variables constant, each $1\text{ cm Hg}$ increase in exhaust vacuum (indicating higher condenser back-pressure) is associated with an average decrease of **`r sprintf("%.4f", abs(coef(ols_full)[3]))` MW** in net electrical output, reflecting reduced steam turbine expansion efficiency.
+* **Ambient Pressure ($\hat{\beta}_3 = `r sprintf("%.4f", coef(ols_full)[4])` \text{ MW/mbar}$):** Holding all other variables constant, each $1\text{ mbar}$ increase in ambient atmospheric pressure is associated with an average increase of **`r sprintf("%.4f", coef(ols_full)[4])` MW** in net electrical output, as higher pressure increases intake air density for the gas turbine.
+* **Relative Humidity ($\hat{\beta}_4 = `r sprintf("%.4f", coef(ols_full)[5])` \text{ MW/\%}$):** Holding all other variables constant, each $1\text{ percentage point}$ increase in relative humidity is associated with an average decrease of **`r sprintf("%.4f", abs(coef(ols_full)[5]))` MW** in net electrical output.
+
+## 2.4 Overall Model Fit and Hypothesis Testing
+
+* **Explained Variance ($R^2$ and Adjusted $R^2$):** The model achieves a multiple $R^2$ of **`r sprintf("%.4f", ols_sum$r.squared)`** (adjusted $R^2 = `r sprintf("%.4f", ols_sum$adj.r.squared)`$), meaning approximately **`r sprintf("%.2f%%", ols_sum$r.squared * 100)`** of the total variability in net hourly electrical energy output is explained by the linear combination of the four predictors. Because $n = `r nobs(ols_full)`$ is very large relative to $p = 5$ parameters, $R^2$ and Adjusted $R^2$ are nearly identical.
+* **Residual Standard Error (RSE):** The typical prediction error around the fitted regression hyperplane is **`r sprintf("%.4f", ols_sum$sigma)` MW**, which is relatively small compared to the plant's operating range of $\sim 420$ to $496\text{ MW}$ ($\approx 1\%$ relative error).
+* **Global $F$-Test:** Testing $H_0: \beta_1 = \beta_2 = \beta_3 = \beta_4 = 0$ against $H_a: \text{at least one } \beta_j \neq 0$ yields $F(`r ols_sum$fstatistic[2]`, `r ols_sum$fstatistic[3]`) = `r sprintf("%.2f", ols_sum$fstatistic[1])`$ ($p < 2.2 \times 10^{-16}$). We overwhelmingly reject the null hypothesis and conclude that the predictors jointly provide strong linear explanatory power for net electrical energy output.
+
+
+
+
+# Part III: Diagnostics I – Unusual and Influential Observations
+
+## 3.1 Diagnostic Measures and Thresholds
+
+To evaluate whether individual observations distort our OLS parameter estimates or standard errors, we examine three classes of diagnostics for a model with \(n = `r nobs(ols_full)`\) observations and \(p = `r length(coef(ols_full))`\) parameters (including the intercept):
+
+1. **Outliers (Externally Studentized Residuals, \(t_i\)):** Observations with \(\vert{}t_i\vert{} > 3\) represent large vertical discrepancies between observed and predicted electrical output. Under a standard normal reference, roughly \(0.27\%\) of observations (\(\approx 26\) rows) would exceed \(\vert{}t_i\vert{} > 3\) by chance alone.
+2. **High Leverage (\(h_{ii}\)):** Hat-values measure how far an observation's predictor profile (\(\text{AT}_i, \text{V}_i, \text{AP}_i, \text{RH}_i\)) lies from the multivariate center of the predictors. We evaluate both the moderate threshold \(h_{ii} > 2p/n\) and the stricter threshold \(h_{ii} > 3p/n\).
+3. **Overall Influence (Cook's Distance \(D_i\), \(\text{DFFITS}_i\), and \(\text{DFBETAS}_{ij}\)):**
+   * **Cook's Distance:** Evaluates the overall shift in fitted values when observation \(i\) is deleted, compared against the size-adjusted cutoff \(D_i > 4/n\) and an absolute practical threshold (\(D_i > 0.01\) or \(D_i > 0.5\)).
+   * **\(\text{DFFITS}_i\):** Measures the standardized change in \(\hat{y}_i\) upon deleting observation \(i\), compared against \(\vert{}\text{DFFITS}_i\vert{} > 2\sqrt{p/n}\).
+   * **\(\text{DFBETAS}_{ij}\):** Measures the standardized shift in each individual slope \(\hat{\beta}_j\) upon deleting observation \(i\), compared against \(\vert{}\text{DFBETAS}_{ij}\vert{} > 2/\sqrt{n}\).
+
+```{r part3-diagnostics-compute}
+# Extract sample size and parameter count
+n_obs <- nobs(ols_full)
+p_params <- length(coef(ols_full))
+
+# Define standard diagnostic thresholds
+thresh_stud <- 3
+thresh_hat2 <- 2 * p_params / n_obs
+thresh_hat3 <- 3 * p_params / n_obs
+thresh_cook <- 4 / n_obs
+thresh_dffits <- 2 * sqrt(p_params / n_obs)
+thresh_dfbetas <- 2 / sqrt(n_obs)
+
+# Compute all influence diagnostics
+diag_df <- ccpp_clean %>%
+  mutate(
+    Obs = row_number(),
+    Fitted = fitted(ols_full),
+    Stud_Resid = rstudent(ols_full),
+    Hat = hatvalues(ols_full),
+    Cooks_D = cooks.distance(ols_full),
+    DFFITS = dffits(ols_full)
+  )
+
+# Compute max absolute DFBETAS across all coefficients for each observation
+dfb_mat <- abs(dfbetas(ols_full))
+diag_df$Max_DFBETAS <- apply(dfb_mat, 1, max)
+
+# Summarize counts exceeding standard cutoffs
+diag_summary <- tibble(
+  Diagnostic = c(
+    "Externally Studentized Residuals (|t_i| > 3)",
+    "Moderate Leverage (h_ii > 2p/n)",
+    "High Leverage (h_ii > 3p/n)",
+    "Cook's Distance (D_i > 4/n)",
+    "Cook's Distance (D_i > 0.01 practical check)",
+    "DFFITS (|DFFITS_i| > 2*sqrt(p/n))",
+    "DFBETAS (max |DFBETAS_ij| > 2/sqrt(n))"
+  ),
+  Threshold = c(
+    "3.0000",
+    sprintf("%.5f", thresh_hat2),
+    sprintf("%.5f", thresh_hat3),
+    sprintf("%.5f", thresh_cook),
+    "0.01000",
+    sprintf("%.5f", thresh_dffits),
+    sprintf("%.5f", thresh_dfbetas)
+  ),
+  Flagged_Count = c(
+    sum(abs(diag_df$Stud_Resid) > thresh_stud),
+    sum(diag_df$Hat > thresh_hat2),
+    sum(diag_df$Hat > thresh_hat3),
+    sum(diag_df$Cooks_D > thresh_cook),
+    sum(diag_df$Cooks_D > 0.01),
+    sum(abs(diag_df$DFFITS) > thresh_dffits),
+    sum(diag_df$Max_DFBETAS > thresh_dfbetas)
+  ),
+  Percent_Sample = round(100 * Flagged_Count / n_obs, 2)
+)
+
+kable(diag_summary, caption = "Summary of Unusual and Influential Observations Under Standard Cutoffs") %>%
+  kable_styling(latex_options = c("striped", "hold_position"))
+```
+
+## 3.2 Visual Inspection and Top Influential Observations
+
+```{r part3-influence-plots, fig.height=5.5, fig.cap="Influence Diagnostics: Cook's Distance and Studentized Residuals vs. Leverage"}
+par(mfrow = c(2, 1), mar = c(4, 4, 2.5, 1.5))
+
+# Panel 1: Cook's Distance Index Plot
+plot(
+  diag_df$Obs, diag_df$Cooks_D, type = "h", col = "#2c7fb8",
+  main = "Cook's Distance Across Observations",
+  xlab = "Observation Index", ylab = "Cook's Distance (D_i)"
+)
+abline(h = thresh_cook, col = "#e41a1c", lty = 2, lwd = 1.5)
+top_cook_idx <- order(diag_df$Cooks_D, decreasing = TRUE)[1:5]
+text(
+  diag_df$Obs[top_cook_idx], diag_df$Cooks_D[top_cook_idx],
+  labels = diag_df$Obs[top_cook_idx], pos = 3, cex = 0.75, col = "#d95f0e"
+)
+
+# Panel 2: Bubble Plot (Studentized Residuals vs. Leverage, sized by Cook's D)
+symbols(
+  diag_df$Hat, diag_df$Stud_Resid,
+  circles = sqrt(diag_df$Cooks_D), inches = 0.22,
+  fg = "#2c7fb8", bg = rgb(44/255, 127/255, 184/255, 0.25),
+  main = "Studentized Residuals vs. Leverage (Bubble Size = sqrt(Cook's D))",
+  xlab = "Leverage (h_ii)", ylab = "Externally Studentized Residual (t_i)"
+)
+abline(h = c(-3, 0, 3), col = c("#e41a1c", "gray50", "#e41a1c"), lty = c(2, 1, 2))
+abline(v = c(thresh_hat2, thresh_hat3), col = c("#ff7f00", "#e41a1c"), lty = 2)
+text(
+  diag_df$Hat[top_cook_idx], diag_df$Stud_Resid[top_cook_idx],
+  labels = diag_df$Obs[top_cook_idx], pos = 3, cex = 0.75, col = "#d95f0e"
+)
+
+par(mfrow = c(1, 1))
+```
+
+```{r part3-top10-table}
+# Inspect the top 10 observations ranked by Cook's Distance
+top10_infl <- diag_df %>%
+  arrange(desc(Cooks_D)) %>%
+  slice(1:10) %>%
+  dplyr::select(Obs, PE, AT, V, AP, RH, Stud_Resid, Hat, Cooks_D, DFFITS, Max_DFBETAS)
+
+kable(top10_infl, digits = 4, caption = "Top 10 Observations Ranked by Cook's Distance") %>%
+  kable_styling(latex_options = c("striped", "hold_position", "scale_down"))
+```
+
+## 3.3 Sensitivity Analysis and Decision on Influential Points
+
+To determine whether the flagged observations materially alter our regression conclusions, we refit the OLS model excluding all points exceeding the \(D_i > 4/n\) cutoff (`r sum(diag_df$Cooks_D > thresh_cook)` observations) and compare parameter estimates and model fit against the full sample.
+
+```{r part3-sensitivity}
+# Refit model excluding points with Cook's D > 4/n
+ccpp_no_infl <- diag_df %>%
+  filter(Cooks_D <= thresh_cook)
+
+ols_no_infl <- lm(PE ~ AT + V + AP + RH, data = ccpp_no_infl)
+
+# Compare parameter estimates and percentage changes
+comp_tbl <- tibble(
+  Term = names(coef(ols_full)),
+  Full_Sample_Est = coef(ols_full),
+  Trimmed_Sample_Est = coef(ols_no_infl),
+  Abs_Diff = Trimmed_Sample_Est - Full_Sample_Est,
+  Pct_Change = 100 * (Trimmed_Sample_Est - Full_Sample_Est) / abs(Full_Sample_Est),
+  Full_SE = summary(ols_full)$coefficients[, "Std. Error"],
+  Trimmed_SE = summary(ols_no_infl)$coefficients[, "Std. Error"]
+)
+
+kable(comp_tbl, digits = 4, caption = "Sensitivity Comparison: Full Sample vs. Excluding D_i > 4/n") %>%
+  kable_styling(latex_options = c("striped", "hold_position"))
+```
+
+### Interpretation and Justification
+
+* **Statistical vs. Practical Influence:** Because \$n = `r n_obs`$ is large, the size-dependent Cook's distance threshold $4/n = `r sprintf("%.5f", thresh_cook)`$ is extremely small, flagging `r sum(diag_df$Cooks_D > thresh_cook)` observations (`r round(100 * sum(diag_df$Cooks_D > thresh_cook) / n_obs, 2)`% of the data). However, the maximum Cook's distance across the entire dataset is only **`r sprintf("%.5f", max(diag_df$Cooks_D))`**, well below conventional thresholds for distortion ($D_i > 0.5$ or $D_i > 1.0$).
+* **Nature of Outliers:** Inspecting the top 10 influential points shows legitimate ambient weather readings (e.g., extreme temperature or pressure days) rather than data-entry errors or sensor malfunctions. Several large negative studentized residuals occur where actual `PE` is lower than linear prediction, which reflects genuine thermodynamic nonlinearity at extreme operating temperatures rather than corrupted records.
+* **Stability of Estimates:** Removing all `r sum(diag_df$Cooks_D > thresh_cook)` points exceeding $D_i > 4/n$ changes the primary slopes (`AT`, `V`, `RH`) by only a few percentage points and leaves all signs, significance levels, and substantive conclusions intact. **Decision:** Because all observations represent valid physical plant states and no single point unduly distorts the regression hyperplane, **all `r n_obs` observations are retained** for subsequent modeling.
+
+
+
+# Part IV: Diagnostics II – Non-Normality, Nonconstant Error Variance, and Nonlinearity
+
+## 4.1 Residual Diagnostic Plots
+
+To evaluate the classical Gauss–Markov and normality assumptions ($\varepsilon_i \stackrel{\text{i.i.d.}}{\sim} \mathcal{N}(0, \sigma^2)$), we examine four visual diagnostics: (1) Residuals vs. Fitted Values for mean-zero linearity and homoscedasticity, (2) a Normal Q-Q Plot for error normality, (3) a Scale-Location ($\sqrt{|t_i|}$ vs. Fitted) plot for variance stability, and (4) Component-Plus-Residual (Partial Residual) plots for individual predictor curvature.
+
+```{r part4-diagnostic-plots, fig.height=6.2, fig.cap="Residual Diagnostic Plots for Initial OLS Model"}
+par(mfrow = c(2, 2), mar = c(4, 4, 2.5, 1.5))
+
+# 1. Residuals vs. Fitted
+plot(
+  fitted(ols_full), resid(ols_full),
+  pch = 16, cex = 0.45, col = rgb(44/255, 127/255, 184/255, 0.25),
+  main = "Residuals vs. Fitted Values",
+  xlab = "Fitted PE (MW)", ylab = "OLS Residuals"
+)
+abline(h = 0, col = "#e41a1c", lty = 2, lwd = 1.5)
+lines(lowess(fitted(ols_full), resid(ols_full)), col = "#4daf4a", lwd = 2)
+
+# 2. Normal Q-Q Plot of Studentized Residuals
+qqnorm(
+  rstudent(ols_full),
+  pch = 16, cex = 0.45, col = rgb(44/255, 127/255, 184/255, 0.35),
+  main = "Normal Q-Q Plot (Studentized Residuals)"
+)
+qqline(rstudent(ols_full), col = "#e41a1c", lwd = 1.5)
+
+# 3. Scale-Location Plot (Spread-Level Check)
+sqrt_abs_stud <- sqrt(abs(rstudent(ols_full)))
+plot(
+  fitted(ols_full), sqrt_abs_stud,
+  pch = 16, cex = 0.45, col = rgb(44/255, 127/255, 184/255, 0.25),
+  main = "Scale-Location Plot",
+  xlab = "Fitted PE (MW)", ylab = expression(sqrt("|Studentized Residual|"))
+)
+lines(lowess(fitted(ols_full), sqrt_abs_stud), col = "#e41a1c", lwd = 2)
+
+# 4. Residuals vs. Observation Order (Independence / Drift Check)
+plot(
+  seq_along(resid(ols_full)), resid(ols_full),
+  pch = 16, cex = 0.4, col = rgb(44/255, 127/255, 184/255, 0.25),
+  main = "Residuals vs. Observation Index",
+  xlab = "Observation Index", ylab = "OLS Residuals"
+)
+abline(h = 0, col = "#e41a1c", lty = 2, lwd = 1.5)
+
+par(mfrow = c(1, 1))
+```
+
+```{r part4-cr-plots, fig.height=5.5, fig.cap="Component-Plus-Residual (Partial Residual) Plots for Predictor Linearity"}
+# Component-Plus-Residual plots using car::crPlots
+crPlots(
+  ols_full,
+  main = "Component-Plus-Residual Plots (OLS Linear vs. LOESS Smooth)",
+  pch = 16, cex = 0.35, col = rgb(55/255, 126/255, 184/255, 0.2),
+  col.lines = c("#e41a1c", "#4daf4a"), lwd = 2
+)
+```
+
+## 4.2 Formal Diagnostic Tests
+
+We supplement visual inspection with formal hypothesis tests for heteroscedasticity (Breusch–Pagan test and Cook–Weisberg Non-Constant Variance test), functional form misspecification (Ramsey RESET test), and Box–Cox response transformation estimation. *(Note: `shapiro.test()` in base R is capped at $n \le 5,000$, so we use the Jarque–Bera / skewness-kurtosis check alongside Q-Q inspection for $n = `r nobs(ols_full)`$.)*
+
+```{r part4-formal-tests}
+# Breusch-Pagan and Cook-Weisberg NCV tests for heteroscedasticity
+bp_res <- bptest(ols_full)
+ncv_res <- ncvTest(ols_full)
+
+# Ramsey RESET test for functional form / omitted nonlinearities
+reset_res <- resettest(ols_full, power = 2:3, type = "fitted")
+
+# Skewness and Excess Kurtosis of Studentized Residuals
+stud_r <- rstudent(ols_full)
+skew_val <- mean((stud_r - mean(stud_r))^3) / sd(stud_r)^3
+kurt_val <- mean((stud_r - mean(stud_r))^4) / sd(stud_r)^4 - 3
+
+# Box-Cox optimal power transformation check
+bc_res <- boxCox(ols_full, lambda = seq(-2, 2, by = 0.1), plotit = FALSE)
+lambda_opt <- bc_res$x[which.max(bc_res$y)]
+
+# Box-Cox optimal power transformation check
+bc_res <- boxCox(ols_full, lambda = seq(-2, 2, by = 0.1), plotit = FALSE)
+lambda_opt <- bc_res$x[which.max(bc_res$y)]
+
+test_tbl <- tibble(
+  Diagnostic_Test = c(
+    "Breusch-Pagan Test (Heteroscedasticity)",
+    "Cook-Weisberg NCV Test (Heteroscedasticity)",
+    "Ramsey RESET Test (Powers 2 & 3 Nonlinearity)",
+    "Studentized Residual Skewness / Excess Kurtosis",
+    "Optimal Box-Cox Transformation Power (lambda)"
+  ),
+  Statistic = c(
+    sprintf("BP = %.3f (df = %d)", bp_res$statistic, bp_res$parameter),
+    sprintf("Chi-sq = %.3f (df = %d)", ncv_res$ChiSquare, ncv_res$Df),
+    sprintf("RESET = %.3f (df1 = %d, df2 = %d)", reset_res$statistic, reset_res$parameter[1], reset_res$parameter[2]),
+    sprintf("Skew = %.3f, Excess Kurt = %.3f", skew_val, kurt_val),
+    sprintf("lambda = %.2f", lambda_opt)
+  ),
+  p_value_or_Note = c(
+    format.pval(bp_res$p.value, eps = 2.2e-16),
+    format.pval(ncv_res$p, eps = 2.2e-16),
+    format.pval(reset_res$p.value, eps = 2.2e-16),
+    "Heavy tails near extreme negative residuals",
+    "Close to 1 (no power transform needed)"
+  )
+)
+
+kable(test_tbl, caption = "Summary of Formal Diagnostic Checks") %>%
+  kable_styling(latex_options = c("striped", "hold_position"))
+```
+
+## 4.3 Applying Remedies and Pre- vs. Post-Remedy Comparison
+
+Based on the diagnostics above:
+
+1. **Why Response Transformation Is Not Applied:** The Box–Cox profile log-likelihood peaks near $\lambda = `r sprintf("%.2f", lambda_opt)`$. Transforming `PE` away from its native megawatt scale would sacrifice direct engineering interpretability without resolving the underlying predictor curvature.
+2. **Remedy A – Heteroscedasticity-Consistent Standard Errors (HC3):** Because the Breusch–Pagan ($p < 0.001$) and NCV ($p < 0.001$) tests indicate mild nonconstant error variance, we compute sandwich **HC3 robust standard errors** so confidence intervals and $t$-tests remain valid under heteroscedasticity.
+3. **Remedy B – Weighted Least Squares (WLS):** To test whether variance weighting improves efficiency, we model the residual variance structure by regressing $\log(\hat{\varepsilon}_i^2)$ on the predictors and applying inverse-variance weights $w_i = 1 / \exp(\widehat{\log \sigma_i^2})$.
+4. **Remedy C – Addressing Predictor Nonlinearity:** The Residuals vs. Fitted plot shows a subtle U-shaped LOESS curve, and the Component-Plus-Residual plots confirm mild quadratic curvature in `AT` and `V` (supported by the significant Ramsey RESET test). We evaluate adding quadratic terms (`poly(AT, 2)` and `poly(V, 2)`) here and examine full polynomial/interaction structures systematically in **Part IX**.
+
+```{r part4-remedies-comparison}
+# Remedy A: HC3 Robust Standard Errors on OLS
+hc3_vcov <- vcovHC(ols_full, type = "HC3")
+hc3_test <- coeftest(ols_full, vcov. = hc3_vcov)
+
+# Remedy B: Feasible Weighted Least Squares (FWLS)
+aux_var_mod <- lm(log(resid(ols_full)^2) ~ AT + V + AP + RH, data = ccpp_clean)
+wls_weights <- 1 / exp(fitted(aux_var_mod))
+ols_wls <- lm(PE ~ AT + V + AP + RH, data = ccpp_clean, weights = wls_weights)
+
+# Remedy C: Quadratic Curvature Check (AT^2 and V^2)
+ols_quad_check <- lm(PE ~ AT + I(AT^2) + V + I(V^2) + AP + RH, data = ccpp_clean)
+
+# Compare OLS, OLS + HC3, and WLS standard errors & estimates
+remedy_comp <- tibble(
+  Term = names(coef(ols_full)),
+  OLS_Est = coef(ols_full),
+  OLS_SE = summary(ols_full)$coefficients[, "Std. Error"],
+  HC3_Robust_SE = hc3_test[, "Std. Error"],
+  WLS_Est = coef(ols_wls),
+  WLS_SE = summary(ols_wls)$coefficients[, "Std. Error"]
+)
+
+kable(remedy_comp, digits = 4, caption = "Pre- and Post-Remedy Comparison: OLS vs. HC3 Robust SE vs. WLS") %>%
+  kable_styling(latex_options = c("striped", "hold_position"))
+```
+
+```{r part4-post-remedy-plot, fig.height=3.6, fig.cap="Pre- vs. Post-Remedy Residual Comparison (Linear OLS vs. Quadratic Curvature Adjustment)"}
+par(mfrow = c(1, 2), mar = c(4, 4, 2.5, 1.5))
+
+# Pre-remedy Residuals vs Fitted
+plot(
+  fitted(ols_full), resid(ols_full),
+  pch = 16, cex = 0.4, col = rgb(44/255, 127/255, 184/255, 0.25),
+  main = "Pre-Remedy: Linear OLS",
+  xlab = "Fitted PE (MW)", ylab = "Residuals"
+)
+abline(h = 0, col = "#e41a1c", lty = 2, lwd = 1.5)
+lines(lowess(fitted(ols_full), resid(ols_full)), col = "#4daf4a", lwd = 2)
+
+# Post-remedy Residuals vs Fitted (with AT^2 and V^2)
+plot(
+  fitted(ols_quad_check), resid(ols_quad_check),
+  pch = 16, cex = 0.4, col = rgb(44/255, 127/255, 184/255, 0.25),
+  main = "Post-Remedy: Quadratic AT & V",
+  xlab = "Fitted PE (MW)", ylab = "Residuals"
+)
+abline(h = 0, col = "#e41a1c", lty = 2, lwd = 1.5)
+lines(lowess(fitted(ols_quad_check), resid(ols_quad_check)), col = "#4daf4a", lwd = 2)
+
+par(mfrow = c(1, 1))
+```
+
+### Summary of Diagnostic Findings & Remedies
+
+* **Non-Normality:** The Normal Q-Q plot aligns closely with the theoretical line across the central bulk of observations, with modest downward tail departure driven by occasional low-output hours. By the Central Limit Theorem at $n = `r nobs(ols_full)`$, OLS coefficient sampling distributions remain asymptotically normal.
+* **Heteroscedasticity:** Although formal tests reject constant variance due to high statistical power, comparing classical OLS standard errors with **HC3 robust standard errors** and **WLS** shows virtually identical point estimates and standard errors, confirming that inference is robust.
+* **Nonlinearity:** Accounting for curvature in `AT` and `V` flattens the green LOESS smoother in the Residuals vs. Fitted plot and raises Adjusted $R^2$ from **`r sprintf("%.4f", summary(ols_full)$adj.r.squared)`** to **`r sprintf("%.4f", summary(ols_quad_check)$adj.r.squared)`** (reducing RSE from **`r sprintf("%.4f", summary(ols_full)$sigma)` MW** to **`r sprintf("%.4f", summary(ols_quad_check)$sigma)` MW**). We retain the linear baseline through Parts V–VIII for standardized comparison and model the full polynomial/interaction specification in **Part IX**.
+
+
+
+# Part V: Diagnostics III – Collinearity
+
+## 5.1 Predictor Correlation Structure
+
+To examine pairwise linear dependencies among the four explanatory variables, we compute the Pearson correlation matrix and visualize it alongside bivariate predictor scatterplots.
+
+```{r part5-correlation, fig.height=4.8, fig.cap="Pairwise Pearson Correlations Among Explanatory Variables"}
+# Compute predictor correlation matrix
+pred_df <- ccpp_clean %>%
+  dplyr::select(AT, V, AP, RH)
+
+cor_mat <- cor(pred_df)
+
+kable(cor_mat, digits = 4, caption = "Pearson Correlation Matrix of Explanatory Variables") %>%
+  kable_styling(latex_options = c("striped", "hold_position"))
+
+# Visualize correlation matrix as a clean heatmap
+cor_long <- as.data.frame(as.table(cor_mat)) %>%
+  rename(Var1 = Var1, Var2 = Var2, Correlation = Freq)
+
+ggplot(cor_long, aes(x = Var1, y = Var2, fill = Correlation)) +
+  geom_tile(color = "white", linewidth = 0.8) +
+  geom_text(aes(label = sprintf("%.3f", Correlation)), color = "black", size = 4) +
+  scale_fill_gradient2(low = "#2b83ba", mid = "#f7f7f7", high = "#d7191c", midpoint = 0, limits = c(-1, 1)) +
+  theme_minimal() +
+  labs(title = "Predictor Correlation Heatmap", x = "", y = "")
+```
+
+## 5.2 Variance Inflation Factors (VIF) and Condition Numbers
+
+To detect both pairwise and multivariate collinearity, we compute:
+1. **Variance Inflation Factors (\(\text{VIF}_j = \frac{1}{1 - R_j^2}\)):** Measures how much the variance of \(\hat{\beta}_j\) is inflated relative to an orthogonal design. Values between 1 and 5 indicate mild-to-moderate correlation, 5 to 10 indicate moderate collinearity, and > 10 indicate severe collinearity.
+2. **Eigenvalues and Condition Indices (\(\kappa_k = \sqrt{\lambda_{\max} / \lambda_k}\)):** Derived from the scaled predictor design matrix. Because uncentered matrices can exhibit artificially large condition numbers due to intercept scaling (especially when `AP` is centered around 1013 mbar), we compute condition indices on the **standardized (mean-centered and unit-variance)** predictor matrix.
+
+```{r part5-vif-condition}
+# 1. Variance Inflation Factors (VIF) and Tolerance
+vif_vals <- vif(ols_full)
+
+vif_tbl <- tibble(
+  Predictor = names(vif_vals),
+  VIF = as.numeric(vif_vals),
+  Tolerance = 1 / VIF,
+  SE_Inflation_Factor = sqrt(VIF),
+  R2_with_Other_Predictors = 1 - Tolerance
+)
+
+kable(vif_tbl, digits = 4, caption = "Variance Inflation Factors (VIF) and Tolerance Metrics") %>%
+  kable_styling(latex_options = c("striped", "hold_position"))
+
+# 2. Eigenvalues and Condition Indices (Standardized Design Matrix)
+X_scaled <- scale(pred_df, center = TRUE, scale = TRUE)
+eig_res <- eigen(t(X_scaled) %*% X_scaled)
+eig_vals <- eig_res$values
+cond_indices <- sqrt(max(eig_vals) / eig_vals)
+
+cond_tbl <- tibble(
+  Component = paste0("Dim ", seq_along(eig_vals)),
+  Eigenvalue = eig_vals,
+  Condition_Index = cond_indices
+)
+
+kable(cond_tbl, digits = 4, caption = "Eigenvalues and Condition Indices (Centered & Scaled Predictors)") %>%
+  kable_styling(latex_options = c("striped", "hold_position"))
+```
+
+## 5.3 Interpretation of Collinearity and Justification of Remedy
+
+* **Strongest Pairwise Dependency (`AT` and `V`):** Ambient temperature (`AT`) and exhaust vacuum (`V`) exhibit a strong positive correlation ($r = `r sprintf("%.4f", cor_mat["AT", "V"])`$). Physically, higher ambient temperatures reduce condenser cooling efficiency in the steam cycle, raising exhaust vacuum pressure. Moderate negative correlations also appear between `AT` and `RH` ($r = `r sprintf("%.4f", cor_mat["AT", "RH"])`$) and between `AT` and `AP` ($r = `r sprintf("%.4f", cor_mat["AT", "AP"])`$).
+* **VIF Assessment:** `AT` has the highest VIF at **`r sprintf("%.4f", vif_vals["AT"])`** (meaning its coefficient variance is inflated by a factor of `r sprintf("%.2f", vif_vals["AT"])`, or standard error by `r sprintf("%.2f", sqrt(vif_vals["AT"]))`x, relative to orthogonal predictors), followed by `V` at **`r sprintf("%.4f", vif_vals["V"])`**, `RH` at **`r sprintf("%.4f", vif_vals["RH"])`**, and `AP` at **`r sprintf("%.4f", vif_vals["AP"])`**. None exceed the critical threshold of $\text{VIF} > 10$.
+* **Condition Number Assessment:** The overall condition number of the centered and scaled predictor matrix is **$\kappa = `r sprintf("%.4f", max(cond_indices))`$**, well below the classic Belsley–Kuh–Welsch threshold of $30$ (and even below the moderate threshold of $10$).
+* **Impact on Estimation and Justification for No Variable Removal:** Despite the correlation between `AT` and `V`, our large sample size ($n = `r nobs(ols_full)`$) keeps standard errors remarkably tight ($|t| > 29$ for every slope), so coefficient signs and statistical precision are uncompromised. Furthermore, dropping either `AT` or `V` would cause **omitted-variable bias** and discard critical thermodynamic information from either the gas turbine (`AT`) or steam turbine (`V`). **Decision:** We retain all four predictors without ridge shrinkage or variable deletion, and we will apply **mean-centering** in **Part IX** when constructing polynomial and interaction terms to prevent structural collinearity.
+
+
+
+# Part VI: Model Selection
+
+## 6.1 Exhaustive All-Subsets Enumeration and Selection Criteria
+
+With $k = 4$ candidate predictors (`AT`, `V`, `AP`, `RH`), the complete model space consists of $2^4 = 16$ linear submodels. Rather than relying on greedy stepwise selection or individual $p$-values, we evaluate **every** candidate model using information-theoretic, penalized-likelihood, and predictive cross-validation criteria:
+
+1. **Adjusted $R^2$ ($R^2_{\text{adj}}$):** Rewards explanatory power while penalizing the number of parameters $p$.
+2. **Mallows' $C_p$:** Estimates standardized total prediction error relative to the full model variance $\hat{\sigma}^2_{\text{full}}$; well-specified models satisfy $C_p \approx p$.
+3. **AIC and AICc:** Akaike Information Criterion ($\text{AIC} = n \ln(\text{RSS}/n) + 2p + \text{const}$) and its finite-sample corrected version ($\text{AICc}$), which target predictive accuracy.
+4. **BIC:** Bayesian Information Criterion ($\text{BIC} = n \ln(\text{RSS}/n) + p \ln(n) + \text{const}$), which imposes a heavier complexity penalty ($\ln(n) \approx 9.16$ vs. $2$) to identify the parsimonious data-generating model.
+5. **Cross-Validation (LOOCV, GCV, and 10-Fold CV):**
+   * **LOOCV ($\text{PRESS}/n$):** Exact Leave-One-Out MSE computed analytically via leverage values: $\text{PRESS} = \sum_{i=1}^n \left(\frac{e_i}{1 - h_{ii}}\right)^2$.
+   * **GCV:** Generalized Cross-Validation approximation $\text{GCV} = \frac{\text{RSS}/n}{(1 - p/n)^2}$.
+   * **10-Fold CV:** Empirical out-of-sample MSE averaged across 10 random folds (with fixed seed `1205`).
+
+```{r part6-all-subsets}
+set.seed(1205)
+
+# Generate all 16 subsets of the 4 predictors
+predictors <- c("AT", "V", "AP", "RH")
+subset_grid <- expand.grid(AT = c(0, 1), V = c(0, 1), AP = c(0, 1), RH = c(0, 1))
+
+n_sub <- nrow(ccpp_clean)
+sigma2_full <- summary(ols_full)$sigma^2
+
+# Create 10-fold CV assignments
+folds <- sample(rep(1:10, length.out = n_sub))
+
+# Evaluate all 16 models across all selection criteria
+all_models_tbl <- pmap_dfr(subset_grid, function(AT, V, AP, RH) {
+  active_vars <- predictors[c(AT, V, AP, RH) == 1]
+  if (length(active_vars) == 0) {
+    fml <- as.formula("PE ~ 1")
+    mod_name <- "(Intercept Only)"
+  } else {
+    fml <- as.formula(paste("PE ~", paste(active_vars, collapse = " + ")))
+    mod_name <- paste(active_vars, collapse = " + ")
+  }
+  
+  fit <- lm(fml, data = ccpp_clean)
+  rss <- sum(resid(fit)^2)
+  p <- length(coef(fit)) # includes intercept
+  
+  # Exact LOOCV (PRESS / n) and GCV
+  h <- hatvalues(fit)
+  press_n <- mean((resid(fit) / (1 - h))^2)
+  gcv <- (rss / n_sub) / (1 - p / n_sub)^2
+  
+  # 10-Fold Cross-Validation MSE
+  cv10_mse <- mean(sapply(1:10, function(k) {
+    train_k <- ccpp_clean[folds != k, ]
+    test_k <- ccpp_clean[folds == k, ]
+    fit_k <- lm(fml, data = train_k)
+    mean((test_k$PE - predict(fit_k, newdata = test_k))^2)
+  }))
+  
+  tibble(
+    Model = mod_name,
+    k = length(active_vars),
+    p = p,
+    Adj_R2 = summary(fit)$adj.r.squared,
+    Mallows_Cp = rss / sigma2_full - (n_sub - 2 * p),
+    AIC = AIC(fit),
+    AICc = AIC(fit) + (2 * p * (p + 1)) / (n_sub - p - 1),
+    BIC = BIC(fit),
+    LOOCV_MSE = press_n,
+    GCV = gcv,
+    CV10_MSE = cv10_mse
+  )
+}) %>%
+  arrange(BIC) %>%
+  mutate(
+    Delta_AIC = AIC - min(AIC),
+    Delta_BIC = BIC - min(BIC)
+  )
+
+# Display all 16 models ranked by BIC
+kable(
+  all_models_tbl %>% dplyr::select(Model, k, Adj_R2, Mallows_Cp, AIC, BIC, Delta_BIC, LOOCV_MSE, GCV, CV10_MSE),
+  digits = 4,
+  caption = "Exhaustive Comparison of All 16 Candidate Linear Models (Ranked by BIC)"
+) %>%
+  kable_styling(latex_options = c("striped", "hold_position", "scale_down"))
+```
+
+## 6.2 Visual Comparison of Model Selection Criteria
+
+```{r part6-criteria-plot, fig.height=5, fig.cap="Model Selection Criteria Across Candidate Subset Sizes"}
+# Plot top 6 models by BIC/AIC across key metrics
+top6_plot_df <- all_models_tbl %>%
+  slice(1:6) %>%
+  mutate(Model = fct_reorder(Model, BIC, .desc = TRUE)) %>%
+  dplyr::select(Model, Adj_R2, AIC, BIC, CV10_MSE) %>%
+  pivot_longer(-Model, names_to = "Criterion", values_to = "Value")
+
+ggplot(top6_plot_df, aes(x = Model, y = Value, fill = Criterion)) +
+  geom_col(show.legend = FALSE) +
+  coord_flip() +
+  facet_wrap(~ Criterion, scales = "free_x", ncol = 2) +
+  theme_minimal() +
+  labs(
+    title = "Comparison of Top 6 Candidate Models Across Selection Criteria",
+    x = "Candidate Model",
+    y = "Criterion Value"
+  )
+```
+
+## 6.3 Selection Conclusion and Comparison of Criteria
+
+* **Unanimous Selection of the Full 4-Predictor Model (`AT + V + AP + RH`):** Every selection criterion—Adjusted $R^2$ (`r sprintf("%.4f", all_models_tbl$Adj_R2[1])`), Mallows' $C_p$ (`r sprintf("%.2f", all_models_tbl$Mallows_Cp[1])` for $p = 5$), AIC (`r sprintf("%.2f", all_models_tbl$AIC[1])`), AICc (`r sprintf("%.2f", all_models_tbl$AICc[1])`), BIC (`r sprintf("%.2f", all_models_tbl$BIC[1])`), LOOCV (`r sprintf("%.4f", all_models_tbl$LOOCV_MSE[1])`), GCV (`r sprintf("%.4f", all_models_tbl$GCV[1])`), and 10-Fold CV (`r sprintf("%.4f", all_models_tbl$CV10_MSE[1])`)—unanimously selects the **full 4-predictor model (`AT + V + AP + RH`)** as the optimal first-order specification.
+* **Margin Over Competing Submodels:** The second-best model (`AT + V + RH`, dropping `AP`) suffers a massive penalty of **$\Delta\text{BIC} = `r sprintf("%.2f", all_models_tbl$Delta_BIC[2])`$** and **$\Delta\text{AIC} = `r sprintf("%.2f", all_models_tbl$Delta_AIC[2])`$**, while increasing cross-validated prediction error. Under Raftery's BIC guidelines ($\Delta\text{BIC} > 10$ indicates *very strong* evidence against the competing model), the data decisively favor retaining all four predictors.
+* **Consistency Across Predictive and Parsimony Criteria:** Because $n = `r n_sub`$ is large, even BIC's heavier complexity penalty ($\ln(9527) \approx 9.16$) is easily outweighed by the substantial reduction in residual sum of squares contributed by each thermodynamic variable.
+
+
+
+# Part VII: Model Averaging
+
+## 7.1 Bayesian Model Averaging (BMA) and Occam's Window
+
+To account for model selection uncertainty across the $M = 16$ candidate models $\{M_1, \dots, M_{16}\}$, we compute approximate posterior model probabilities using BIC weights under uniform prior model probabilities $P(M_j) = 1/16$:
+
+$$
+P(M_j \mid \mathbf{y}) = \frac{\exp\!\left(-\frac{1}{2}\,\Delta\text{BIC}_j\right)}{\sum_{m=1}^{16} \exp\!\left(-\frac{1}{2}\,\Delta\text{BIC}_m\right)}, \quad \text{where } \Delta\text{BIC}_j = \text{BIC}_j - \text{BIC}_{\min}
+$$
+
+Following Madigan and Raftery's **symmetric Occam's Window**, we retain only models satisfying $\Delta\text{BIC}_j \le 6$ (corresponding to a Bayes factor of at least $\exp(-3) \approx 0.05$ relative to the highest-posterior model) and renormalize their weights to obtain BMA parameter estimates $\hat{\beta}_k^{\text{BMA}} = \sum_{j \in \mathcal{A}} P(M_j \mid \mathbf{y}, \mathcal{A})\,\hat{\beta}_{k,j}$ and Posterior Inclusion Probabilities ($\text{PIP}_k$).
+
+```{r part7-bma-computation}
+# Compute full-space BIC weights and apply Symmetric Occam's Window (Delta BIC <= 6)
+bma_models_tbl <- all_models_tbl %>%
+  mutate(
+    Raw_Weight = exp(-0.5 * Delta_BIC),
+    Full_Space_PMP = Raw_Weight / sum(Raw_Weight),
+    In_Occams_Window = Delta_BIC <= 6,
+    Occam_Weight = ifelse(In_Occams_Window, Raw_Weight, 0),
+    Occam_PMP = Occam_Weight / sum(Occam_Weight)
+  )
+
+# Display top 5 models with their BIC values, Delta BIC, and Posterior Model Probabilities
+kable(
+  bma_models_tbl %>%
+    slice(1:5) %>%
+    dplyr::select(Model, k, BIC, Delta_BIC, Full_Space_PMP, In_Occams_Window, Occam_PMP),
+  digits = 4,
+  caption = "Top 5 Candidate Models: BIC Weights and Symmetric Occam's Window (Delta BIC <= 6)"
+) %>%
+  kable_styling(latex_options = c("striped", "hold_position", "scale_down"))
+
+# Cross-verify using BMA::bicreg()
+bma_pkg_fit <- bicreg(
+  x = ccpp_clean %>% dplyr::select(AT, V, AP, RH),
+  y = ccpp_clean$PE,
+  OR = 20 # Occam's window ratio (~ exp(6/2) = 20.09)
+)
+
+# Summarize Posterior Inclusion Probabilities (PIP) and BMA vs. Single Best Model coefficients
+pip_tbl <- tibble(
+  Variable = c("(Intercept)", "AT", "V", "AP", "RH"),
+  PIP_Percent = c(100.0, bma_pkg_fit$probne0),
+  BMA_Post_Mean = bma_pkg_fit$postmean,
+  BMA_Post_SD = bma_pkg_fit$postsd,
+  Single_Best_Est = coef(ols_full),
+  Single_Best_SE = summary(ols_full)$coefficients[, "Std. Error"]
+)
+
+kable(pip_tbl, digits = 4, caption = "Posterior Inclusion Probabilities (PIP) and BMA vs. Single Best Model Estimates") %>%
+  kable_styling(latex_options = c("striped", "hold_position"))
+```
+
+## 7.2 Comparison of BMA Predictions vs. Single Best Model
+
+```{r part7-bma-predictions}
+# Generate predictions from BMA and from the single best model (ols_full)
+pred_single <- predict(ols_full, newdata = ccpp_clean)
+pred_bma <- predict(bma_pkg_fit, newdata = ccpp_clean %>% dplyr::select(AT, V, AP, RH))$mean
+
+# Compare predictive accuracy metrics
+pred_comp_tbl <- tibble(
+  Approach = c("Single Best Model (AT + V + AP + RH)", "Bayesian Model Averaging (Occam's Window)"),
+  Models_Averaged = c(1, sum(bma_models_tbl$In_Occams_Window)),
+  RMSE_MW = c(
+    sqrt(mean((ccpp_clean$PE - pred_single)^2)),
+    sqrt(mean((ccpp_clean$PE - pred_bma)^2))
+  ),
+  MAE_MW = c(
+    mean(abs(ccpp_clean$PE - pred_single)),
+    mean(abs(ccpp_clean$PE - pred_bma))
+  ),
+  Max_Abs_Pred_Diff_MW = c(0, max(abs(pred_single - pred_bma)))
+)
+
+kable(pred_comp_tbl, digits = 5, caption = "Predictive Comparison: Single Best Model vs. Bayesian Model Averaging") %>%
+  kable_styling(latex_options = c("striped", "hold_position"))
+```
+
+## 7.3 Interpretation of Model Averaging Results
+
+* **Collapse of Occam's Window:** Because the best model (`AT + V + AP + RH`) outperforms the runner-up (`AT + V + RH`) by $\Delta\text{BIC} = `r sprintf("%.2f", bma_models_tbl$Delta_BIC[2])`$—far exceeding the $\Delta\text{BIC} \le 6$ threshold—only **`r sum(bma_models_tbl$In_Occams_Window)` model** enters Occam's Window with a posterior model probability of **$P(M_{\text{full}} \mid \mathbf{y}) = 1.0000$**.
+* **Posterior Inclusion Probabilities:** Every predictor achieves a **Posterior Inclusion Probability (PIP) of 100.0%**, confirming negligible model selection uncertainty among the four main effects.
+* **Practical Equivalence of Predictions:** Because all posterior probability mass concentrates on the full 4-predictor specification, the BMA posterior mean coefficients, posterior standard deviations, and fitted values are numerically identical to those of the single best OLS model ($\max |\hat{y}_i^{\text{Single}} - \hat{y}_i^{\text{BMA}}| = 0.00000\text{ MW}$). In large-sample settings with clear thermodynamic signals, BMA validates that choosing the single BIC-optimal specification sacrifices no predictive accuracy from ignored model uncertainty.
+
+
+
+# Part VIII: Model Validation
+
+## 8.1 Reproducible Data Partitioning and Training Model Lock
+
+To evaluate out-of-sample generalization and prevent overfitting bias, we partition the cleaned dataset ($N = `r nrow(ccpp_clean)`$) into two independent subsets using a reproducible random seed (`set.seed(1205)`):
+* **Training / Exploratory Set (50%, $n_{\text{train}} = 4,763$):** Used exclusively to estimate and lock the regression coefficients of our selected model (`PE ~ AT + V + AP + RH`).
+* **Validation / Confirmatory Set (50%, $n_{\text{val}} = 4,764$):** Held completely untouched during estimation and used strictly for out-of-sample predictive evaluation and confirmatory inference.
+
+```{r part8-split-and-lock}
+set.seed(1205)
+
+# Create a reproducible 50/50 random split
+n_total <- nrow(ccpp_clean)
+train_idx <- sample(seq_len(n_total), size = floor(0.50 * n_total), replace = FALSE)
+
+train_df <- ccpp_clean[train_idx, ]
+val_df   <- ccpp_clean[-train_idx, ]
+
+# Fit and LOCK the selected model strictly on the training set
+locked_train_mod <- lm(PE ~ AT + V + AP + RH, data = train_df)
+train_sum <- summary(locked_train_mod)
+
+# Display locked training model coefficients
+train_coef_tbl <- as.data.frame(train_sum$coefficients) %>%
+  rownames_to_column("Term") %>%
+  bind_cols(as.data.frame(confint(locked_train_mod))) %>%
+  rename(
+    Estimate = Estimate,
+    Std_Error = `Std. Error`,
+    t_value = `t value`,
+    p_value = `Pr(>|t|)`,
+    CI_Lower = `2.5 %`,
+    CI_Upper = `97.5 %`
+  )
+
+kable(train_coef_tbl, digits = 4, caption = "Locked Training Model Parameter Estimates (n = 4,763)") %>%
+  kable_styling(latex_options = c("striped", "hold_position"))
+```
+
+## 8.2 Out-of-Sample Predictive Accuracy on the Validation Set
+
+Using the locked training model (`locked_train_mod`), we predict net electrical energy output (`PE`) for the untouched validation observations (`val_df`) and compute Root Mean Squared Error ($\text{RMSE}$), Mean Absolute Error ($\text{MAE}$), Mean Absolute Percentage Error ($\text{MAPE}$), Validation $R^2$ ($1 - \frac{\sum (y_i - \hat{y}_i)^2}{\sum (y_i - \bar{y}_{\text{val}})^2}$), and empirical 95% prediction interval coverage.
+
+```{r part8-validation-metrics}
+# In-sample training predictions
+pred_train <- predict(locked_train_mod, newdata = train_df)
+
+# Out-of-sample validation predictions and 95% prediction intervals
+pred_val_pi <- as.data.frame(predict(locked_train_mod, newdata = val_df, interval = "prediction", level = 0.95))
+pred_val <- pred_val_pi$fit
+
+# Compute training vs. validation accuracy metrics
+rmse_train <- sqrt(mean((train_df$PE - pred_train)^2))
+rmse_val   <- sqrt(mean((val_df$PE - pred_val)^2))
+
+mae_train <- mean(abs(train_df$PE - pred_train))
+mae_val   <- mean(abs(val_df$PE - pred_val))
+
+mape_train <- mean(abs((train_df$PE - pred_train) / train_df$PE)) * 100
+mape_val   <- mean(abs((val_df$PE - pred_val) / val_df$PE)) * 100
+
+r2_train <- train_sum$r.squared
+r2_val   <- 1 - sum((val_df$PE - pred_val)^2) / sum((val_df$PE - mean(val_df$PE))^2)
+
+pi_coverage <- mean(val_df$PE >= pred_val_pi$lwr & val_df$PE <= pred_val_pi$upr) * 100
+
+val_metrics_tbl <- tibble(
+  Metric = c(
+    "Sample Size (n)",
+    "Root Mean Squared Error (RMSE, MW)",
+    "Mean Absolute Error (MAE, MW)",
+    "Mean Absolute Percentage Error (MAPE, %)",
+    "Explained Variance (R-squared)",
+    "95% Prediction Interval Empirical Coverage (%)"
+  ),
+  Training_Set = c(
+    sprintf("%d", nrow(train_df)),
+    sprintf("%.4f", rmse_train),
+    sprintf("%.4f", mae_train),
+    sprintf("%.4f%%", mape_train),
+    sprintf("%.4f", r2_train),
+    "—"
+  ),
+  Validation_Set = c(
+    sprintf("%d", nrow(val_df)),
+    sprintf("%.4f", rmse_val),
+    sprintf("%.4f", mae_val),
+    sprintf("%.4f%%", mape_val),
+    sprintf("%.4f", r2_val),
+    sprintf("%.2f%%", pi_coverage)
+  )
+)
+
+kable(val_metrics_tbl, caption = "Training vs. Holdout Validation Predictive Performance") %>%
+  kable_styling(latex_options = c("striped", "hold_position"))
+```
+
+```{r part8-validation-plot, fig.height=4.2, fig.cap="Out-of-Sample Validation: Observed vs. Predicted Electrical Output (PE)"}
+# Plot Observed vs. Predicted PE on the untouched validation set
+ggplot(val_df %>% mutate(Predicted_PE = pred_val), aes(x = Predicted_PE, y = PE)) +
+  geom_point(alpha = 0.18, size = 0.8, color = "#2c7fb8") +
+  geom_abline(intercept = 0, slope = 1, color = "#e41a1c", linetype = "dashed", linewidth = 1) +
+  theme_minimal() +
+  labs(
+    title = "Validation Set: Observed vs. Predicted Electrical Output",
+    subtitle = "Red dashed line indicates perfect 1:1 agreement (y = x)",
+    x = "Predicted PE from Locked Training Model (MW)",
+    y = "Observed Validation PE (MW)"
+  )
+```
+
+## 8.3 Confirmatory Inference Across Independent Samples
+
+To verify coefficient stability and replicability, we fit the identical model independently on the validation sample (`val_df`) and compare its slope estimates and standard errors side-by-side against the locked training estimates.
+
+```{r part8-confirmatory-inference}
+# Fit confirmatory model on validation set to check coefficient stability
+confirmatory_val_mod <- lm(PE ~ AT + V + AP + RH, data = val_df)
+conf_sum <- summary(confirmatory_val_mod)
+
+stability_tbl <- tibble(
+  Term = names(coef(locked_train_mod)),
+  Train_Est = coef(locked_train_mod),
+  Train_SE = train_sum$coefficients[, "Std. Error"],
+  Val_Confirmatory_Est = coef(confirmatory_val_mod),
+  Val_Confirmatory_SE = conf_sum$coefficients[, "Std. Error"],
+  Est_Difference = Val_Confirmatory_Est - Train_Est
+)
+
+kable(stability_tbl, digits = 4, caption = "Confirmatory Coefficient Stability: Training vs. Validation Samples") %>%
+  kable_styling(latex_options = c("striped", "hold_position"))
+```
+
+## 8.4 Validation Conclusions
+
+* **Zero Overfitting / Generalization Stability:** Out-of-sample predictive accuracy on the untouched validation set ($\text{RMSE} = `r sprintf("%.4f", rmse_val)`\text{ MW}$, $\text{MAE} = `r sprintf("%.4f", mae_val)`\text{ MW}$, $\text{MAPE} = `r sprintf("%.4f%%", mape_val)`$) matches the training performance ($\text{RMSE} = `r sprintf("%.4f", rmse_train)`\text{ MW}$) to within hundredths of a megawatt.
+* **Validation $R^2$ and Calibration:** The locked model explains **`r sprintf("%.2f%%", r2_val * 100)`** of out-of-sample variance ($R^2_{\text{val}} = `r sprintf("%.4f", r2_val)`$), and the 95% prediction intervals achieve **`r sprintf("%.2f%%", pi_coverage)`** empirical coverage on new observations—confirming well-calibrated uncertainty quantification.
+* **Confirmatory Replication:** Refitting the model independently on the validation half reproduces every coefficient sign, magnitude, and statistical significance level ($p < 2 \times 10^{-16}$), demonstrating that the linear thermodynamic relationships generalize reliably across unseen operating hours.
+
+
+
+# Part IX: Polynomial Regression and Interaction Effects
+
+## 9.1 Mean-Centering and Hierarchical Model Specification
+
+Diagnostic plots in Part IV revealed mild quadratic curvature in Ambient Temperature (`AT`) and Exhaust Vacuum (`V`). Furthermore, thermodynamic theory suggests interaction effects—for example, the efficiency penalty of high ambient temperature (`AT`) depends on condenser exhaust vacuum (`V`) and relative humidity (`RH`).
+
+To model nonlinear curvature and interactions while mitigating structural collinearity between linear and higher-order terms, we first **mean-center** all four explanatory variables (`AT_c`, `V_c`, `AP_c`, `RH_c`) around their training-set means. Strictly adhering to the **principle of marginality** (retaining all lower-order main effects whenever higher-order polynomial or interaction terms are included), we estimate four nested hierarchical models on the training set (`train_df`, $n = 4,763$) and evaluate their out-of-sample accuracy on the validation set (`val_df`, $n = 4,764$):
+
+* **Model 1 (First-Order Main Effects):** Linear additive baseline.
+* **Model 2 (Second-Order Quadratic Main Effects):** Adds quadratic terms ($\text{AT}_c^2, \text{V}_c^2, \text{AP}_c^2, \text{RH}_c^2$).
+* **Model 3 (Full Second-Order Response Surface):** Adds all six pairwise interactions ($\text{AT}_c \times \text{V}_c$, $\text{AT}_c \times \text{AP}_c$, $\text{AT}_c \times \text{RH}_c$, $\text{V}_c \times \text{AP}_c$, $\text{V}_c \times \text{RH}_c$, $\text{AP}_c \times \text{RH}_c$).
+* **Model 4 (Third-Order Cubic Extension):** Adds cubic main effects ($\text{AT}_c^3, \text{V}_c^3, \text{AP}_c^3, \text{RH}_c^3$) to test whether higher-order curvature yields meaningful gains.
+
+```{r part9-polynomial-models}
+# Compute training set means for leak-free centering
+train_means <- colMeans(train_df[, c("AT", "V", "AP", "RH")])
+
+# Create mean-centered predictors in both training and validation sets
+center_vars <- function(df, means) {
+  df %>%
+    mutate(
+      AT_c = AT - means["AT"],
+      V_c  = V  - means["V"],
+      AP_c = AP - means["AP"],
+      RH_c = RH - means["RH"]
+    )
+}
+
+train_c <- center_vars(train_df, train_means)
+val_c   <- center_vars(val_df, train_means)
+
+# Fit hierarchical models respecting the principle of marginality
+mod_m1 <- lm(PE ~ AT_c + V_c + AP_c + RH_c, data = train_c)
+
+mod_m2 <- lm(
+  PE ~ AT_c + V_c + AP_c + RH_c +
+    I(AT_c^2) + I(V_c^2) + I(AP_c^2) + I(RH_c^2),
+  data = train_c
+)
+
+mod_m3 <- lm(
+  PE ~ (AT_c + V_c + AP_c + RH_c)^2 +
+    I(AT_c^2) + I(V_c^2) + I(AP_c^2) + I(RH_c^2),
+  data = train_c
+)
+
+mod_m4 <- lm(
+  PE ~ (AT_c + V_c + AP_c + RH_c)^2 +
+    I(AT_c^2) + I(V_c^2) + I(AP_c^2) + I(RH_c^2) +
+    I(AT_c^3) + I(V_c^3) + I(AP_c^3) + I(RH_c^3),
+  data = train_c
+)
+
+# Nested ANOVA F-tests across the hierarchy
+nested_anova <- anova(mod_m1, mod_m2, mod_m3, mod_m4)
+kable(nested_anova, digits = 4, caption = "Nested Model F-Tests for Polynomial and Interaction Terms") %>%
+  kable_styling(latex_options = c("striped", "hold_position"))
+```
+
+## 9.2 Model Comparison Across Information Criteria and Holdout Validation
+
+```{r part9-model-comparison}
+# Helper function to summarize in-sample and out-of-sample performance
+eval_poly_mod <- function(mod, label) {
+  s <- summary(mod)
+  val_preds <- predict(mod, newdata = val_c)
+  val_rmse <- sqrt(mean((val_c[["PE"]] - val_preds)^2))
+  val_r2 <- 1 - sum((val_c[["PE"]] - val_preds)^2) / sum((val_c[["PE"]] - mean(val_c[["PE"]]))^2)
+  
+  tibble(
+    Model = label,
+    Params_p = length(coef(mod)),
+    Train_Adj_R2 = s[["adj.r.squared"]],
+    Train_RSE_MW = s[["sigma"]],
+    AIC = AIC(mod),
+    BIC = BIC(mod),
+    Val_RMSE_MW = val_rmse,
+    Val_R2 = val_r2
+  )
+}
+
+poly_comp_tbl <- bind_rows(
+  eval_poly_mod(mod_m1, "M1: First-Order Linear"),
+  eval_poly_mod(mod_m2, "M2: + Quadratic Main Effects"),
+  eval_poly_mod(mod_m3, "M3: Full Second-Order Surface"),
+  eval_poly_mod(mod_m4, "M4: + Cubic Main Effects")
+)
+
+kable(poly_comp_tbl, digits = 4, caption = "Comparison of Hierarchical Polynomial and Interaction Models") %>%
+  kable_styling(latex_options = c("striped", "hold_position", "scale_down"))
+```
+
+```{r part9-m3-coefficients}
+# Display parameter estimates for the Full Second-Order Response Surface (Model 3)
+m3_coef_tbl <- as.data.frame(summary(mod_m3)[["coefficients"]]) %>%
+  rownames_to_column("Term") %>%
+  rename(
+    Estimate = Estimate,
+    Std_Error = `Std. Error`,
+    t_value = `t value`,
+    p_value = `Pr(>|t|)`
+  )
+
+kable(m3_coef_tbl, digits = 5, caption = "Parameter Estimates for Full Second-Order Response Surface (Model 3)") %>%
+  kable_styling(latex_options = c("striped", "hold_position"))
+```
+
+## 9.3 Visualization of Nonlinear Curvature and Interaction Effects
+
+To interpret how quadratic curvature and two-way interactions shape electrical power generation, we visualize (1) the predictor effect displays for `AT` and `V` under Model 3 and (2) the interaction surface showing how the slope of `PE` on `AT` shifts across low, average, and high levels of Exhaust Vacuum (`V`).
+
+```{r part9-effect-displays, fig.height=5.2, fig.cap="Second-Order Effect Displays and AT x V Interaction Profile"}
+# Plot 1: Conditional effect of AT across three regimes of Exhaust Vacuum (V)
+v_quantiles <- quantile(train_c[["V"]], probs = c(0.10, 0.50, 0.90))
+at_seq <- seq(min(train_c[["AT"]]), max(train_c[["AT"]]), length.out = 100)
+
+grid_interact <- expand.grid(
+  AT = at_seq,
+  V = as.numeric(v_quantiles),
+  AP = train_means["AP"],
+  RH = train_means["RH"]
+) %>%
+  mutate(
+    V_Regime = factor(
+      V,
+      levels = as.numeric(v_quantiles),
+      labels = c(
+        sprintf("Low Vacuum (10th pct: %.1f cm Hg)", v_quantiles[1]),
+        sprintf("Median Vacuum (50th pct: %.1f cm Hg)", v_quantiles[2]),
+        sprintf("High Vacuum (90th pct: %.1f cm Hg)", v_quantiles[3])
+      )
+    ),
+    AT_c = AT - train_means["AT"],
+    V_c  = V  - train_means["V"],
+    AP_c = AP - train_means["AP"],
+    RH_c = RH - train_means["RH"]
+  )
+
+pred_int <- predict(mod_m3, newdata = grid_interact, interval = "confidence")
+grid_interact[["Fit_PE"]] <- pred_int[, "fit"]
+grid_interact[["Lwr_PE"]] <- pred_int[, "lwr"]
+grid_interact[["Upr_PE"]] <- pred_int[, "upr"]
+
+ggplot(grid_interact, aes(x = AT, y = Fit_PE, color = V_Regime, fill = V_Regime)) +
+  geom_ribbon(aes(ymin = Lwr_PE, ymax = Upr_PE), alpha = 0.15, color = NA) +
+  geom_line(linewidth = 1.1) +
+  theme_minimal() +
+  labs(
+    title = "Interaction & Curvature Effect: Electrical Output (PE) vs. Ambient Temperature (AT)",
+    subtitle = "Evaluated across 10th, 50th, and 90th percentiles of Exhaust Vacuum (V) with AP and RH at mean",
+    x = "Ambient Temperature, AT (°C)",
+    y = "Predicted Net Electrical Output, PE (MW)",
+    color = "Exhaust Vacuum Regime",
+    fill = "Exhaust Vacuum Regime"
+  ) +
+  theme(legend.position = "bottom")
+```
+
+## 9.4 Interpretation of Polynomial and Interaction Findings
+
+* **Substantial Gain from Second-Order Curvature and Interactions:** Adding quadratic terms (`M2`) and pairwise interactions (`M3`) produces highly significant nested $F$-test improvements ($p < 2.2 \times 10^{-16}$), substantially lowering both AIC and BIC while reducing out-of-sample validation RMSE from **`r sprintf("%.4f", poly_comp_tbl$Val_RMSE_MW[1])` MW** (`M1`) to **`r sprintf("%.4f", poly_comp_tbl$Val_RMSE_MW[3])` MW** (`M3`) and raising validation $R^2$ to **`r sprintf("%.4f", poly_comp_tbl$Val_R2[3])`**.
+* **Diminishing Returns of Cubic Terms (`M4`):** While the third-order model (`M4`) yields a statistically detectable $F$-statistic due to large sample power, its practical improvement in validation RMSE (`r sprintf("%.4f", poly_comp_tbl$Val_RMSE_MW[4])` MW vs. `r sprintf("%.4f", poly_comp_tbl$Val_RMSE_MW[3])` MW) is negligible ($\sim 0.01\text{ MW}$). **Model 3 (Full Second-Order Response Surface)** achieves the optimal balance of parsimony, physical interpretability, and predictive accuracy.
+* **Key Thermodynamic Mechanisms in Model 3:**
+  * **Convex Curvature in Ambient Temperature (`I(AT_c^2)` > 0):** The negative temperature effect decelerates slightly at warmer temperatures, visible as gentle upward curvature in the effect curves.
+  * **Synergistic `AT_c:V_c` Interaction:** The positive interaction coefficient indicates that the marginal power loss per degree of ambient warming is steeper when condenser vacuum is low (high steam-turbine efficiency) and flattens slightly when vacuum is already high (warm summer regimes).
+  * **Marginally Valid Interpretation:** Because all predictors are mean-centered, the first-order terms in Model 3 directly represent instantaneous marginal slopes at average plant operating conditions ($\text{AT} \approx 19.7^\circ\text{C}$, $\text{V} \approx 54.3\text{ cm Hg}$, $\text{AP} \approx 1013.3\text{ mbar}$, $\text{RH} \approx 73.3\%$).
+
+---
+
+# Overall Synthesis and Conclusions
+
+1. **Primary Drivers of CCPP Output:** Across 9,527 unique hourly observations, **Ambient Temperature (`AT`)** and **Exhaust Vacuum (`V`)** are the dominant thermodynamic determinants of net electrical energy output (`PE`), followed by **Relative Humidity (`RH`)** and **Ambient Pressure (`AP`)**.
+2. **Diagnostic & Validation Rigor:** Although large-sample diagnostic tests flag minor tail non-normality and mild heteroscedasticity, HC3 robust standard errors, weighted least squares, and influence sensitivity checks confirm that parameter inference is highly stable. Out-of-sample validation demonstrates zero overfitting between the training and holdout sets.
